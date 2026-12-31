@@ -3,7 +3,7 @@ import type { ThemeMode, ThemeTokens } from '../types';
 export const APP_NAME = 'ToolKliq';
 export const APP_TAGLINE = 'Easy Photo, Exam Size & PDF Helper';
 export const PACKAGE_ID = 'com.mindkliq.toolkliq';
-export const APP_VERSION = '1.0.3';
+export const APP_VERSION = '1.0.4';
 
 /**
  * Centralized monetization & feature toggles.

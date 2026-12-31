@@ -165,7 +165,7 @@ export const ta: TranslationSchema = {
     btnMergePdfs: 'PDF இணைக்கவும்',
     btnExtractPages: 'தேர்ந்த பக்கங்களை சேமி',
     btnConvertToFormat: '{format} ஆக சேமி',
-    btnProcessOffline: 'கோப்பை உருவாக்கு',
+    btnProcessOffline: 'மாற்று',
     errPickBothSides: 'ID அட்டையின் முன் & பின் இரு படங்களையும் தேர்.',
     errPickOneImage: 'முதலில் குறைந்தது ஒரு படத்தை தேர்.',
     errPickTwoPdfs: 'இணைக்க குறைந்தது 2 PDF கோப்புகள் தேர்.',

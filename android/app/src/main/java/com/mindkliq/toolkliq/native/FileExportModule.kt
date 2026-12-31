@@ -1,5 +1,7 @@
 package com.mindkliq.toolkliq.native
 
+import android.app.Activity
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
 import android.media.MediaScannerConnection
@@ -9,6 +11,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.BaseActivityEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -31,15 +34,106 @@ class FileExportModule(
     Thread(runnable, "ToolKliq-FileExport").apply { priority = Thread.NORM_PRIORITY }
   }
 
+  private var pendingCameraPromise: Promise? = null
+  private var pendingCameraFile: File? = null
+
+  private val activityEventListener = object : BaseActivityEventListener() {
+    override fun onActivityResult(
+      activity: Activity,
+      requestCode: Int,
+      resultCode: Int,
+      data: Intent?,
+    ) {
+      if (requestCode != REQUEST_CODE_CAMERA) {
+        return
+      }
+      val promise = pendingCameraPromise
+      val file = pendingCameraFile
+      pendingCameraPromise = null
+      pendingCameraFile = null
+      if (promise == null) {
+        return
+      }
+      if (resultCode != Activity.RESULT_OK) {
+        try { file?.delete() } catch (_: Exception) {}
+        promise.reject("CAMERA_CANCELLED", "Camera capture cancelled")
+        return
+      }
+      if (file == null || !file.exists() || file.length() == 0L) {
+        try { file?.delete() } catch (_: Exception) {}
+        promise.reject("CAMERA_EMPTY", "Captured photo could not be saved")
+        return
+      }
+      promise.resolve(
+        Arguments.createMap().apply {
+          putString("uri", Uri.fromFile(file).toString())
+          putString("path", file.absolutePath)
+          putString("name", file.name)
+          putString("mimeType", "image/jpeg")
+          putDouble("size", file.length().toDouble())
+        },
+      )
+    }
+  }
+
+  init {
+    reactContext.addActivityEventListener(activityEventListener)
+  }
+
   companion object {
     private const val SUBDIR = "ToolKliq"
+    private const val REQUEST_CODE_CAMERA = 41021
   }
 
   override fun getName(): String = "FileExportModule"
 
   override fun invalidate() {
+    reactContext.removeActivityEventListener(activityEventListener)
+    pendingCameraPromise?.reject("CAMERA_CANCELLED", "Module invalidated")
+    pendingCameraPromise = null
+    pendingCameraFile = null
     executor.shutdownNow()
     super.invalidate()
+  }
+
+  @ReactMethod
+  fun capturePhoto(promise: Promise) {
+    val activity = reactContext.currentActivity
+    if (activity == null) {
+      promise.reject("NO_ACTIVITY", "Screen is not ready to open the camera")
+      return
+    }
+    if (pendingCameraPromise != null) {
+      promise.reject("CAMERA_BUSY", "Camera is already open")
+      return
+    }
+    try {
+      val captureIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+      if (captureIntent.resolveActivity(reactContext.packageManager) == null) {
+        promise.reject("NO_CAMERA_APP", "No camera app found on this device")
+        return
+      }
+      val camDir = File(reactContext.cacheDir, "toolkliq_camera").apply { mkdirs() }
+      val outFile = File(camDir, "ToolKliq_Camera_${System.currentTimeMillis()}.jpg")
+      val contentUri = FileProvider.getUriForFile(
+        reactContext,
+        "${reactContext.packageName}.fileprovider",
+        outFile,
+      )
+      captureIntent.putExtra(MediaStore.EXTRA_OUTPUT, contentUri)
+      captureIntent.clipData = ClipData.newRawUri("photo", contentUri)
+      captureIntent.addFlags(
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+      )
+      pendingCameraFile = outFile
+      pendingCameraPromise = promise
+      activity.startActivityForResult(captureIntent, REQUEST_CODE_CAMERA)
+    } catch (e: Exception) {
+      try { pendingCameraFile?.delete() } catch (_: Exception) {}
+      pendingCameraFile = null
+      pendingCameraPromise = null
+      promise.reject("CAMERA_ERROR", e.message ?: "Failed to open camera", e)
+    }
   }
 
   @ReactMethod
@@ -313,6 +407,7 @@ class FileExportModule(
           File(reactContext.cacheDir, "toolkliq_work"),
           File(reactContext.cacheDir, "toolkliq_share"),
           File(reactContext.cacheDir, "toolkliq_thumbs"),
+          File(reactContext.cacheDir, "toolkliq_camera"),
         )
         for (dir in dirs) {
           if (dir.exists()) {

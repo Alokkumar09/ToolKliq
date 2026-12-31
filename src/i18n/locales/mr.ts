@@ -165,7 +165,7 @@ export const mr: TranslationSchema = {
     btnMergePdfs: 'PDF जोडा',
     btnExtractPages: 'निवडलेली पाने सेव्ह करा',
     btnConvertToFormat: '{format} म्हणून सेव्ह करा',
-    btnProcessOffline: 'फाइल तयार करा',
+    btnProcessOffline: 'कन्व्हर्ट करा',
     errPickBothSides: 'कृपया ID कार्डचे पुढील व मागील दोन्ही फोटो निवडा.',
     errPickOneImage: 'कृपया आधी किमान एक फोटो निवडा.',
     errPickTwoPdfs: 'जोडण्यासाठी किमान 2 PDF निवडा.',

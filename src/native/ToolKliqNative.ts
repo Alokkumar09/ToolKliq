@@ -160,6 +160,13 @@ interface FileExportNative {
   ): Promise<NativeExportResult>;
   shareFile(sourcePath: string, mimeType: string): Promise<boolean>;
   openFile(sourcePathOrUri: string, mimeType: string): Promise<boolean>;
+  capturePhoto(): Promise<{
+    uri: string;
+    path: string;
+    name: string;
+    mimeType: string;
+    size: number;
+  }>;
   cleanupTempCache(): Promise<number>;
   zipFiles(
     sourcePaths: string[],
@@ -331,6 +338,15 @@ export const FileExport = {
     requireModule<FileExportNative>('FileExportModule').shareFile(sourcePath, mimeType),
   openFile: (sourcePathOrUri: string, mimeType: string) =>
     requireModule<FileExportNative>('FileExportModule').openFile(sourcePathOrUri, mimeType),
+  capturePhoto: () => {
+    const mod = requireModule<FileExportNative>('FileExportModule');
+    if (typeof mod.capturePhoto !== 'function') {
+      throw new Error(
+        'Camera support needs an app rebuild. Run npx react-native run-android to update the app.',
+      );
+    }
+    return mod.capturePhoto();
+  },
   cleanupTempCache: async (): Promise<number> => {
     const mod = getModule<FileExportNative>('FileExportModule');
     if (!mod) {

@@ -165,7 +165,7 @@ export const te: TranslationSchema = {
     btnMergePdfs: 'PDFలు కలుపు',
     btnExtractPages: 'ఎంచుకున్న పేజీలు సేవ్ చేయి',
     btnConvertToFormat: '{format} గా సేవ్ చేయి',
-    btnProcessOffline: 'ఫైల్ తయారు చేయి',
+    btnProcessOffline: 'మార్చు',
     errPickBothSides: 'ID కార్డ్ ముందు & వెనుక ఫోటోలు రెండూ ఎంచుకోండి.',
     errPickOneImage: 'ముందు కనీసం ఒక ఫోటో ఎంచుకోండి.',
     errPickTwoPdfs: 'కలపడానికి కనీసం 2 PDF ఫైల్స్ ఎంచుకోండి.',

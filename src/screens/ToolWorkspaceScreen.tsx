@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   DeviceEventEmitter,
@@ -14,11 +14,11 @@ import { pick, types as docTypes, isErrorWithCode, errorCodes } from '@react-nat
 import { FlashList, type ListRenderItem } from '@shopify/flash-list';
 import FastImage from 'react-native-fast-image';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { BackIcon, ShieldOfflineIcon } from '../components/Icons';
+import { BackIcon, CameraIcon, FolderIcon, ShieldOfflineIcon } from '../components/Icons';
 import { APP_NAME } from '../config/appConfig';
 import { useApp } from '../hooks/useApp';
 import { formatText, type TranslationSchema } from '../i18n';
-import { ImageEngine, PdfEngine } from '../native/ToolKliqNative';
+import { FileExport, ImageEngine, PdfEngine } from '../native/ToolKliqNative';
 import type { ImageEnhanceMode, ImageOutputFormat, ThemeTokens, ToolDefinition } from '../types';
 import {
   cmToPx,
@@ -198,6 +198,15 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
   const [pdfDpi, setPdfDpi] = useState<number>(150);
   const [pdfGrayscale, setPdfGrayscale] = useState(false);
   const [pdfThumbs, setPdfThumbs] = useState<PdfThumbItem[]>([]);
+  const [multiShotCamera, setMultiShotCamera] = useState(false);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const [format, setFormat] = useState<ImageOutputFormat>(preset?.format ?? 'JPEG');
   const [enhance, setEnhance] = useState<ImageEnhanceMode>('none');
@@ -373,6 +382,158 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
       isSplitPdf,
       showToast,
       t.workspace.errPickFailed,
+    ],
+  );
+
+  const captureFromCamera = useCallback(
+    async (slot?: 'front' | 'back') => {
+      if (!FileExport.isAvailable()) {
+        showToast('Camera capture is currently available on Android only.', 'info');
+        return;
+      }
+      const wantPdf = isMultiPdf || isSinglePdf;
+      const allowMulti = isMultiImage || isMultiPdf || isLongImage || isBatchConvert;
+
+      if (isIdCard && slot) {
+        try {
+          const captured = await FileExport.capturePhoto();
+          if (!captured?.uri) {
+            return;
+          }
+          const enriched = await enrichFile(
+            captured.uri,
+            captured.name || `id_${slot}.jpg`,
+            captured.size || 0,
+            false,
+          );
+          if (slot === 'front') {
+            setFrontId(enriched);
+          } else {
+            setBackId(enriched);
+          }
+        } catch (err) {
+          const code =
+            typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as { code?: unknown }).code)
+              : '';
+          if (code !== 'CAMERA_CANCELLED') {
+            const msg = err instanceof Error ? err.message : 'Could not open camera.';
+            showToast(msg, 'error');
+          }
+        }
+        return;
+      }
+
+      if (wantPdf && !PdfEngine.isAvailable()) {
+        showToast('PDF engine is not available on this device.', 'error');
+        return;
+      }
+
+      // On multi-item tools, Multi-Shot keeps reopening the system camera until the user presses Back/Cancel.
+      const keepLooping = allowMulti && multiShotCamera;
+      let addedCount = 0;
+
+      while (isMountedRef.current) {
+        let captured: { uri: string; path: string; name: string; mimeType: string; size: number };
+        try {
+          captured = await FileExport.capturePhoto();
+        } catch (err) {
+          const code =
+            typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as { code?: unknown }).code)
+              : '';
+          if (code !== 'CAMERA_CANCELLED') {
+            const msg = err instanceof Error ? err.message : 'Could not open camera.';
+            showToast(msg, 'error');
+          }
+          break;
+        }
+
+        if (!captured?.uri || !isMountedRef.current) {
+          break;
+        }
+
+        try {
+          if (wantPdf) {
+            const stamp = `${new Date()
+              .toISOString()
+              .replace(/[-:T]/g, '')
+              .slice(0, 14)}_${addedCount + 1}`;
+            const scanName = `ToolKliq_Scan_${stamp}.pdf`;
+            const pdfRes = await PdfEngine.imagesToPdf([captured.uri], scanName);
+            const enrichedPdf = await enrichFile(
+              pdfRes.outputUri || pdfRes.outputPath,
+              pdfRes.fileName || scanName,
+              pdfRes.outputBytes || 0,
+              true,
+            );
+            if (allowMulti) {
+              setFiles(prev => [...prev, enrichedPdf]);
+            } else {
+              setFiles([enrichedPdf]);
+            }
+            if (isSinglePdf) {
+              const count = enrichedPdf.pageCount || 1;
+              setPagesInput(count > 1 ? `1-${count}` : '1');
+              if ((isSplitPdf || isOrganizePdf || isPdfToJpg) && PdfEngine.isAvailable()) {
+                PdfEngine.renderPdfThumbnails(enrichedPdf.uri, 20)
+                  .then(res => setPdfThumbs(res.thumbnails))
+                  .catch(() => setPdfThumbs([]));
+              }
+            }
+          } else {
+            const enriched = await enrichFile(
+              captured.uri,
+              captured.name || 'camera_photo.jpg',
+              captured.size || 0,
+              false,
+            );
+            if (allowMulti) {
+              setFiles(prev => [...prev, enriched]);
+            } else {
+              setFiles([enriched]);
+            }
+          }
+          addedCount += 1;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Could not add captured photo.';
+          showToast(msg, 'error');
+          break;
+        }
+
+        if (!keepLooping) {
+          break;
+        }
+        // Brief pause lets the previous camera Activity finish closing cleanly before reopening.
+        await new Promise<void>(resolve => setTimeout(resolve, 220));
+      }
+
+      if (addedCount > 0 && isMountedRef.current) {
+        if (wantPdf) {
+          showToast(
+            addedCount === 1
+              ? 'Photo scanned to PDF.'
+              : `${addedCount} photos scanned to PDF.`,
+            'success',
+          );
+        } else if (keepLooping) {
+          showToast(`${addedCount} photo${addedCount === 1 ? '' : 's'} added from camera.`, 'success');
+        }
+      }
+    },
+    [
+      enrichFile,
+      isBatchConvert,
+      isIdCard,
+      isLongImage,
+      isMultiImage,
+      isMultiPdf,
+      isOrganizePdf,
+      isPdfToJpg,
+      isSinglePdf,
+      isSplitPdf,
+      multiShotCamera,
+      showToast,
     ],
   );
 
@@ -671,22 +832,37 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
             makeOutName('organized_pdf', 'pdf'),
           );
         } else if (isCompressPdf) {
+          let outPrefix = 'reduce_pdf_balanced';
           if (compressLevel === 'custom') {
-            const rawNum = parseFloat(pdfTargetValue);
+            const normalized = pdfTargetValue.trim().replace(',', '.');
+            const rawNum = parseFloat(normalized);
             if (!Number.isFinite(rawNum) || rawNum <= 0) {
-              showToast('Please enter a valid target size (like 200 KB or 1 MB).', 'error');
+              showToast('Please enter a valid target size (5 KB or more, like 50 KB or 1.5 MB).', 'error');
               return;
             }
             pdfMaxKB = pdfTargetUnit === 'MB' ? rawNum * 1024 : rawNum;
+            if (pdfMaxKB < 5) {
+              showToast('Please enter a target size of at least 5 KB.', 'error');
+              return;
+            }
+            const labelNum = normalized.replace(/[^0-9.]/g, '').replace('.', '_');
+            outPrefix = `reduce_pdf_${labelNum}${pdfTargetUnit.toLowerCase()}`;
+          } else if (compressLevel === 'high') {
+            outPrefix = 'reduce_pdf_smallest';
+          } else if (compressLevel === 'low') {
+            outPrefix = 'reduce_pdf_best_quality';
           }
           res = await PdfEngine.compressPdf(
             sourcePdf.uri,
             compressLevel === 'custom' ? 'balanced' : compressLevel,
-            makeOutName('compressed_pdf', 'pdf'),
+            makeOutName(outPrefix, 'pdf'),
             pdfMaxKB,
           );
           if (pdfMaxKB && res.targetMet === false) {
-            showToast('Closest possible size saved. Try a bigger limit if needed.', 'info');
+            showToast(
+              `Smallest possible PDF is ${formatKB(res.outputBytes)} (limit was ${formatKB(Math.round(pdfMaxKB * 1024))}).`,
+              'info',
+            );
           }
         } else if (isWatermarkPdf) {
           res = await PdfEngine.watermarkPdf(sourcePdf.uri, {
@@ -989,21 +1165,52 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
                 <Text style={[styles.idHint, { color: theme.colors.textMuted }]} numberOfLines={1}>
                   {card.item ? card.item.name : t.workspace.tapToPickPhoto}
                 </Text>
+                <View style={styles.idActionRow}>
+                  <Pressable
+                    onPress={() => pickFiles(card.slot)}
+                    hitSlop={4}
+                    style={[
+                      styles.idActionBtn,
+                      {
+                        backgroundColor: theme.colors.surfaceMuted,
+                        borderColor: theme.colors.border,
+                      },
+                    ]}>
+                    <FolderIcon color={theme.colors.textSecondary} size={13} />
+                    <Text style={[styles.idActionText, { color: theme.colors.textSecondary }]}>
+                      Gallery
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => captureFromCamera(card.slot)}
+                    hitSlop={4}
+                    style={[
+                      styles.idActionBtn,
+                      {
+                        backgroundColor: theme.colors.primarySoft,
+                        borderColor: theme.colors.primary,
+                      },
+                    ]}>
+                    <CameraIcon color={theme.colors.accent} size={13} />
+                    <Text style={[styles.idActionText, { color: theme.colors.accent }]}>
+                      Camera
+                    </Text>
+                  </Pressable>
+                </View>
               </Pressable>
             ))}
           </View>
         ) : (
           <View style={styles.section}>
-            <Pressable
-              onPress={() => pickFiles()}
-              style={({ pressed }) => [
+            <View
+              style={[
                 styles.dropZone,
                 {
-                  backgroundColor: pressed ? theme.colors.surfaceElevated : theme.colors.surface,
+                  backgroundColor: theme.colors.surface,
                   borderColor: files.length > 0 ? theme.colors.primary : theme.colors.border,
                 },
               ]}>
-              <Text style={[styles.dropTitle, { color: theme.colors.accent }]}>
+              <Text style={[styles.dropTitle, { color: theme.colors.text }]}>
                 {isMultiImage
                   ? files.length > 0
                     ? t.workspace.addMoreImages
@@ -1021,9 +1228,72 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
                         : t.workspace.selectPhoto}
               </Text>
               <Text style={[styles.dropHint, { color: theme.colors.textMuted }]}>
-                {t.workspace.dropHint}
+                {isMultiPdf || isSinglePdf
+                  ? 'Pick a PDF file or scan directly with your camera'
+                  : t.workspace.dropHint}
               </Text>
-            </Pressable>
+              <View style={styles.pickerActionRow}>
+                <Pressable
+                  onPress={() => pickFiles()}
+                  style={({ pressed }) => [
+                    styles.pickerBtn,
+                    {
+                      backgroundColor: pressed
+                        ? theme.colors.surfaceElevated
+                        : theme.colors.surfaceMuted,
+                      borderColor: theme.colors.border,
+                    },
+                  ]}>
+                  <FolderIcon color={theme.colors.text} size={16} />
+                  <Text style={[styles.pickerBtnText, { color: theme.colors.text }]} numberOfLines={1}>
+                    {isMultiPdf || isSinglePdf ? 'Choose PDF' : 'Gallery / Files'}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => captureFromCamera()}
+                  style={({ pressed }) => [
+                    styles.pickerBtn,
+                    {
+                      backgroundColor: pressed
+                        ? theme.colors.primary
+                        : theme.colors.primarySoft,
+                      borderColor: theme.colors.primary,
+                    },
+                  ]}>
+                  {({ pressed }) => (
+                    <>
+                      <CameraIcon
+                        color={pressed ? theme.colors.primaryText : theme.colors.accent}
+                        size={16}
+                      />
+                      <Text
+                        style={[
+                          styles.pickerBtnText,
+                          {
+                            color: pressed ? theme.colors.primaryText : theme.colors.accent,
+                          },
+                        ]}
+                        numberOfLines={1}>
+                        {isMultiPdf || isSinglePdf ? 'Scan Camera' : 'Camera'}
+                      </Text>
+                    </>
+                  )}
+                </Pressable>
+              </View>
+              {isMultiImage || isMultiPdf || isLongImage || isBatchConvert ? (
+                <View style={styles.multiShotRow}>
+                  <Text style={[styles.multiShotLabel, { color: theme.colors.textSecondary }]}>
+                    Multi-Shot Camera (auto-open next · press Back to finish)
+                  </Text>
+                  <Switch
+                    value={multiShotCamera}
+                    onValueChange={setMultiShotCamera}
+                    trackColor={{ false: theme.colors.border, true: theme.colors.primary }}
+                    thumbColor="#FFFFFF"
+                  />
+                </View>
+              ) : null}
+            </View>
 
             {files.length > 0 ? (
               <View style={styles.pickedListWrap}>
@@ -1175,9 +1445,9 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
                       {lvl === 'high'
                         ? 'Smallest'
                         : lvl === 'low'
-                          ? 'Sharpest'
+                          ? 'Best Quality'
                           : lvl === 'custom'
-                            ? 'Custom KB/MB'
+                            ? 'Specific KB/MB'
                             : 'Balanced'}
                     </Text>
                   </Pressable>
@@ -1186,95 +1456,152 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
             </View>
 
             {compressLevel === 'custom' ? (
-              <>
-                <View style={styles.panelHeaderRow}>
-                  <Text style={[styles.fieldLabel, { color: theme.colors.textMuted }]}>
-                    MAXIMUM FILE SIZE
-                  </Text>
-                  <View style={[styles.unitSwitch, { backgroundColor: theme.colors.surfaceMuted }]}>
-                    {(['KB', 'MB'] as const).map(u => (
-                      <Pressable
-                        key={u}
-                        onPress={() => setPdfTargetUnit(u)}
-                        style={[
-                          styles.unitBtn,
-                          pdfTargetUnit === u && { backgroundColor: theme.colors.primary },
-                        ]}>
-                        <Text
-                          style={[
-                            styles.unitBtnText,
-                            {
-                              color:
-                                pdfTargetUnit === u
-                                  ? theme.colors.primaryText
-                                  : theme.colors.textMuted,
-                            },
-                          ]}>
-                          {u}
-                        </Text>
-                      </Pressable>
-                    ))}
-                  </View>
-                </View>
+              (() => {
+                const parsedVal = parseFloat(pdfTargetValue.trim().replace(',', '.'));
+                const parsedKB =
+                  Number.isFinite(parsedVal) && parsedVal > 0
+                    ? pdfTargetUnit === 'MB'
+                      ? parsedVal * 1024
+                      : parsedVal
+                    : 0;
+                const isValidTarget = parsedKB >= 5;
+                return (
+                  <>
+                    <View style={styles.panelHeaderRow}>
+                      <Text style={[styles.fieldLabel, { color: theme.colors.textMuted }]}>
+                        {pdfTargetUnit === 'MB' ? 'ENTER SPECIFIC MB' : 'ENTER SPECIFIC KB'}
+                      </Text>
+                      <View style={[styles.unitSwitch, { backgroundColor: theme.colors.surfaceMuted }]}>
+                        {(['KB', 'MB'] as const).map(u => (
+                          <Pressable
+                            key={u}
+                            onPress={() => setPdfTargetUnit(u)}
+                            style={[
+                              styles.unitBtn,
+                              pdfTargetUnit === u && { backgroundColor: theme.colors.primary },
+                            ]}>
+                            <Text
+                              style={[
+                                styles.unitBtnText,
+                                {
+                                  color:
+                                    pdfTargetUnit === u
+                                      ? theme.colors.primaryText
+                                      : theme.colors.textMuted,
+                                },
+                              ]}>
+                              {u}
+                            </Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    </View>
 
-                <TextInput
-                  value={pdfTargetValue}
-                  onChangeText={setPdfTargetValue}
-                  keyboardType="decimal-pad"
-                  placeholder={pdfTargetUnit === 'MB' ? 'e.g. 1.5' : 'e.g. 200'}
-                  placeholderTextColor={theme.colors.textMuted}
-                  style={[
-                    styles.input,
-                    {
-                      backgroundColor: theme.colors.surfaceMuted,
-                      borderColor: theme.colors.border,
-                      color: theme.colors.text,
-                    },
-                  ]}
-                />
+                    <View
+                      style={[
+                        styles.targetInputRow,
+                        {
+                          backgroundColor: theme.colors.surfaceMuted,
+                          borderColor:
+                            pdfTargetValue.trim() && !isValidTarget
+                              ? theme.colors.danger
+                              : theme.colors.border,
+                        },
+                      ]}>
+                      <TextInput
+                        value={pdfTargetValue}
+                        onChangeText={setPdfTargetValue}
+                        keyboardType="decimal-pad"
+                        selectTextOnFocus
+                        placeholder={
+                          pdfTargetUnit === 'MB'
+                            ? 'Type any MB (e.g. 0.5, 1.5)'
+                            : 'Type any KB (e.g. 5, 37, 150)'
+                        }
+                        placeholderTextColor={theme.colors.textMuted}
+                        style={[styles.targetInputFlex, { color: theme.colors.text }]}
+                      />
+                      {pdfTargetValue.length > 0 ? (
+                        <Pressable
+                          onPress={() => setPdfTargetValue('')}
+                          hitSlop={8}
+                          style={styles.clearInputBtn}>
+                          <Text style={[styles.clearInputText, { color: theme.colors.textMuted }]}>
+                            ×
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <Text style={[styles.targetUnitSuffix, { color: theme.colors.accent }]}>
+                        {pdfTargetUnit}
+                      </Text>
+                    </View>
 
-                <View style={styles.chipWrapRow}>
-                  {(
-                    [
-                      { value: '100', unit: 'KB' as const, label: '100 KB' },
-                      { value: '200', unit: 'KB' as const, label: '200 KB' },
-                      { value: '500', unit: 'KB' as const, label: '500 KB' },
-                      { value: '1', unit: 'MB' as const, label: '1 MB' },
-                      { value: '2', unit: 'MB' as const, label: '2 MB' },
-                    ]
-                  ).map(quick => {
-                    const active =
-                      pdfTargetUnit === quick.unit && pdfTargetValue.trim() === quick.value;
-                    return (
-                      <Pressable
-                        key={quick.label}
-                        onPress={() => {
-                          setPdfTargetValue(quick.value);
-                          setPdfTargetUnit(quick.unit);
-                        }}
-                        style={[
-                          styles.chipBtn,
-                          {
-                            backgroundColor: active
-                              ? theme.colors.primarySoft
-                              : theme.colors.surfaceMuted,
-                            borderColor: active ? theme.colors.primary : theme.colors.border,
-                          },
-                        ]}>
-                        <Text
-                          style={[
-                            styles.chipBtnText,
-                            {
-                              color: active ? theme.colors.accent : theme.colors.textSecondary,
-                            },
-                          ]}>
-                          {quick.label}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
-                </View>
-              </>
+                    <Text
+                      style={[
+                        styles.helperText,
+                        {
+                          color:
+                            pdfTargetValue.trim() && !isValidTarget
+                              ? theme.colors.danger
+                              : theme.colors.textMuted,
+                        },
+                      ]}>
+                      {!pdfTargetValue.trim()
+                        ? 'Min 5 KB · Type any specific KB or MB target (best clarity within your limit).'
+                        : !isValidTarget
+                          ? 'Minimum target size is 5 KB.'
+                          : pdfTargetUnit === 'MB'
+                            ? `Target: ≤ ${parsedVal} MB (${Math.round(parsedKB)} KB) · best quality that fits.`
+                            : `Target: ≤ ${parsedVal} KB · best quality that fits.`}
+                    </Text>
+
+                    <View style={styles.chipWrapRow}>
+                      {(
+                        [
+                          { value: '5', unit: 'KB' as const, label: '5 KB' },
+                          { value: '20', unit: 'KB' as const, label: '20 KB' },
+                          { value: '50', unit: 'KB' as const, label: '50 KB' },
+                          { value: '100', unit: 'KB' as const, label: '100 KB' },
+                          { value: '200', unit: 'KB' as const, label: '200 KB' },
+                          { value: '500', unit: 'KB' as const, label: '500 KB' },
+                          { value: '1', unit: 'MB' as const, label: '1 MB' },
+                          { value: '2', unit: 'MB' as const, label: '2 MB' },
+                        ]
+                      ).map(quick => {
+                        const active =
+                          pdfTargetUnit === quick.unit && pdfTargetValue.trim() === quick.value;
+                        return (
+                          <Pressable
+                            key={quick.label}
+                            onPress={() => {
+                              setPdfTargetValue(quick.value);
+                              setPdfTargetUnit(quick.unit);
+                            }}
+                            style={[
+                              styles.chipBtn,
+                              {
+                                backgroundColor: active
+                                  ? theme.colors.primarySoft
+                                  : theme.colors.surfaceMuted,
+                                borderColor: active ? theme.colors.primary : theme.colors.border,
+                              },
+                            ]}>
+                            <Text
+                              style={[
+                                styles.chipBtnText,
+                                {
+                                  color: active ? theme.colors.accent : theme.colors.textSecondary,
+                                },
+                              ]}>
+                              {quick.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </>
+                );
+              })()
             ) : null}
           </View>
         ) : null}
@@ -1921,7 +2248,13 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
           <TextInput
             value={customOutputName}
             onChangeText={setCustomOutputName}
-            placeholder="e.g. rahul_ssc_photo"
+            placeholder={
+              isCompressPdf
+                ? 'e.g. my_reduced_pdf'
+                : isSinglePdf || isMultiPdf || isMultiImage
+                  ? 'e.g. my_document'
+                  : 'e.g. rahul_ssc_photo'
+            }
             placeholderTextColor={theme.colors.textMuted}
             style={[
               styles.input,
@@ -1991,15 +2324,11 @@ export const ToolWorkspaceScreen: React.FC<ToolWorkspaceScreenProps> = React.mem
                     ? t.workspace.btnMergePdfs
                     : isSplitPdf
                       ? t.workspace.btnExtractPages
-                      : isLongImage
-                        ? 'Join Photos Now'
-                        : isBatchConvert
-                          ? 'Convert All Photos'
-                          : isPdfToJpg
-                            ? formatText(t.workspace.btnConvertToFormat, { format: pdfImgFormat })
-                            : tool.kind === 'convert'
-                              ? formatText(t.workspace.btnConvertToFormat, { format })
-                              : t.workspace.btnProcessOffline}
+                      : isPdfToJpg
+                        ? formatText(t.workspace.btnConvertToFormat, { format: pdfImgFormat })
+                        : tool.kind === 'convert'
+                          ? formatText(t.workspace.btnConvertToFormat, { format })
+                          : t.workspace.btnProcessOffline}
             </Text>
           )}
         </Pressable>
@@ -2090,11 +2419,11 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 1.5,
     borderStyle: 'dashed',
-    paddingVertical: 22,
-    paddingHorizontal: 16,
+    paddingVertical: 16,
+    paddingHorizontal: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
+    gap: 6,
   },
   dropTitle: {
     fontSize: 15,
@@ -2103,6 +2432,60 @@ const styles = StyleSheet.create({
   dropHint: {
     fontSize: 11,
     textAlign: 'center',
+  },
+  pickerActionRow: {
+    flexDirection: 'row',
+    gap: 8,
+    width: '100%',
+    marginTop: 6,
+  },
+  pickerBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 11,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 10,
+  },
+  pickerBtnText: {
+    fontSize: 13,
+    fontWeight: '800',
+  },
+  multiShotRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    width: '100%',
+    gap: 8,
+    paddingTop: 4,
+  },
+  multiShotLabel: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  idActionRow: {
+    flexDirection: 'row',
+    gap: 6,
+    width: '100%',
+    marginTop: 4,
+  },
+  idActionBtn: {
+    flex: 1,
+    height: 30,
+    borderRadius: 8,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  idActionText: {
+    fontSize: 11,
+    fontWeight: '700',
   },
   pickedListWrap: {
     minHeight: 62,
@@ -2216,6 +2599,36 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     fontSize: 14,
     fontWeight: '600',
+  },
+  targetInputRow: {
+    height: 46,
+    borderRadius: 11,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  targetInputFlex: {
+    flex: 1,
+    height: '100%',
+    fontSize: 15,
+    fontWeight: '700',
+    paddingVertical: 0,
+  },
+  clearInputBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  clearInputText: {
+    fontSize: 20,
+    fontWeight: '600',
+    lineHeight: 22,
+  },
+  targetUnitSuffix: {
+    fontSize: 13,
+    fontWeight: '800',
+    letterSpacing: 0.4,
   },
   helperText: {
     fontSize: 11,

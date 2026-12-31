@@ -630,3 +630,26 @@ export const ChevronRightIcon: React.FC<IconProps> = React.memo(({ color, size =
     />
   </Svg>
 ));
+
+export const CameraIcon: React.FC<IconProps> = React.memo(({ color, size = 18 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M4 8.5A2 2 0 0 1 6 6.5h2l1.4-2h5.2L16 6.5h2a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8.5Z"
+      stroke={color}
+      strokeWidth={1.9}
+      strokeLinejoin="round"
+    />
+    <Circle cx={12} cy={12.8} r={3.3} stroke={color} strokeWidth={1.9} />
+  </Svg>
+));
+
+export const FolderIcon: React.FC<IconProps> = React.memo(({ color, size = 18 }) => (
+  <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+    <Path
+      d="M3.5 7.5A2 2 0 0 1 5.5 5.5h4l2 2h7a2 2 0 0 1 2 2v7.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-9.5Z"
+      stroke={color}
+      strokeWidth={1.9}
+      strokeLinejoin="round"
+    />
+  </Svg>
+));

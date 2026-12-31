@@ -496,7 +496,7 @@ class PdfEngineModule(
 
         val workDir = File(reactContext.cacheDir, "toolkliq_work").apply { mkdirs() }
         val fileName = options?.getString("outputFileName")?.takeIf { it.isNotBlank() }
-          ?: "ToolKliq_Compressed_${System.currentTimeMillis()}.pdf"
+          ?: "ToolKliq_Reduced_PDF_${System.currentTimeMillis()}.pdf"
         val outFile = File(workDir, fileName)
 
         // Custom target KB/MB mode: already fits — copy original untouched.
@@ -511,34 +511,50 @@ class PdfEngineModule(
         }
 
         val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+        val grayMatrix = ColorMatrix().apply { setSaturation(0f) }
+        val grayPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG).apply {
+          colorFilter = ColorMatrixColorFilter(grayMatrix)
+        }
         val reusableBos = java.io.ByteArrayOutputStream(65536)
 
-        fun renderCandidate(maxEdge: Int, jpegQuality: Int, dest: File) {
+        fun renderCandidate(maxEdge: Int, jpegQuality: Int, dest: File, grayscale: Boolean = false) {
           val doc = PdfDocument()
           try {
             for (p in 0 until pageCount) {
               if (cancelRequested.get()) {
                 throw InterruptedException("JOB_CANCELLED")
               }
-              val srcPage = renderer!!.openPage(p)
+              val srcPage = renderer.openPage(p)
               val pageW = max(1, srcPage.width)
               val pageH = max(1, srcPage.height)
               val scale = min(2.0f, maxEdge.toFloat() / max(pageW, pageH).toFloat())
               val bmpW = max(1, (pageW * scale).roundToInt())
               val bmpH = max(1, (pageH * scale).roundToInt())
               var rawBmp: Bitmap? = null
+              var grayBmp: Bitmap? = null
               var recompressed: Bitmap? = null
               try {
-                rawBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.RGB_565)
+                rawBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
                 Canvas(rawBmp).drawColor(Color.WHITE)
                 srcPage.render(rawBmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
                 srcPage.close()
 
+                val bitmapToCompress = if (grayscale) {
+                  grayBmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                  Canvas(grayBmp).drawBitmap(rawBmp, 0f, 0f, grayPaint)
+                  rawBmp.recycle()
+                  rawBmp = null
+                  grayBmp
+                } else {
+                  rawBmp
+                }
+
                 reusableBos.reset()
-                rawBmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, reusableBos)
+                bitmapToCompress.compress(Bitmap.CompressFormat.JPEG, jpegQuality, reusableBos)
                 val jpegBytes = reusableBos.toByteArray()
-                rawBmp.recycle()
+                bitmapToCompress.recycle()
                 rawBmp = null
+                grayBmp = null
 
                 recompressed = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
                 val pageInfo = PdfDocument.PageInfo.Builder(pageW, pageH, p + 1).create()
@@ -554,6 +570,7 @@ class PdfEngineModule(
                 doc.finishPage(dstPage)
               } finally {
                 try { if (recompressed != null && !recompressed.isRecycled) recompressed.recycle() } catch (_: Exception) {}
+                try { if (grayBmp != null && !grayBmp.isRecycled) grayBmp.recycle() } catch (_: Exception) {}
                 try { if (rawBmp != null && !rawBmp.isRecycled) rawBmp.recycle() } catch (_: Exception) {}
               }
             }
@@ -579,46 +596,79 @@ class PdfEngineModule(
           return@execute
         }
 
-        // Adaptive progressive ladder ordered from sharpest to smallest; skips high tiers when ratio is aggressive.
-        val ratio = if (totalInputBytes > 0L) targetBytes.toDouble() / totalInputBytes.toDouble() else 0.5
+        // Ordered from sharpest (largest) to most compact (smallest), including grayscale tiers for ultra-small targets (e.g. 5–30 KB).
+        data class PdfTier(val maxEdge: Int, val quality: Int, val grayscale: Boolean = false)
         val fullLadder = listOf(
-          Pair(1550, 82),
-          Pair(1400, 68),
-          Pair(1240, 56),
-          Pair(1080, 44),
-          Pair(920, 34),
-          Pair(780, 26),
-          Pair(660, 19),
-          Pair(540, 14),
+          PdfTier(2200, 90),
+          PdfTier(1850, 84),
+          PdfTier(1550, 78),
+          PdfTier(1400, 68),
+          PdfTier(1240, 56),
+          PdfTier(1080, 46),
+          PdfTier(920, 36),
+          PdfTier(780, 28),
+          PdfTier(660, 20),
+          PdfTier(540, 15),
+          PdfTier(440, 13),
+          PdfTier(360, 11),
+          PdfTier(480, 14, grayscale = true),
+          PdfTier(360, 11, grayscale = true),
+          PdfTier(280, 9, grayscale = true),
+          PdfTier(220, 7, grayscale = true),
+          PdfTier(160, 6, grayscale = true),
+          PdfTier(120, 5, grayscale = true),
         )
-        val startIdx = when {
-          ratio < 0.12 -> 4
-          ratio < 0.25 -> 3
-          ratio < 0.45 -> 2
-          ratio < 0.7 -> 1
-          else -> 0
-        }
-        val candidates = fullLadder.subList(startIdx, fullLadder.size)
+
         val attemptFile = File(workDir, "cmp_try_${System.currentTimeMillis()}.pdf")
-        var bestSize = Long.MAX_VALUE
+        val bestFitFile = File(workDir, "cmp_fit_${System.currentTimeMillis()}.pdf")
+        val smallestFile = File(workDir, "cmp_min_${System.currentTimeMillis()}.pdf")
+        var bestFitIdx = Int.MAX_VALUE
+        var smallestSize = Long.MAX_VALUE
         var targetMet = false
 
+        // Binary search selects the highest-quality tier that still fits <= targetBytes.
+        var lo = 0
+        var hi = fullLadder.lastIndex
+        var step = 0
+        val estimatedSteps = 6
+
         try {
-          for ((idx, tier) in candidates.withIndex()) {
-            emitProgress("compress_pdf", idx + 1, candidates.size)
-            renderCandidate(tier.first, tier.second, attemptFile)
+          while (lo <= hi) {
+            step += 1
+            val mid = (lo + hi) ushr 1
+            val tier = fullLadder[mid]
+            emitProgress("compress_pdf", min(step, estimatedSteps), estimatedSteps)
+            renderCandidate(tier.maxEdge, tier.quality, attemptFile, tier.grayscale)
             val len = attemptFile.length()
-            if (len < bestSize) {
-              bestSize = len
-              attemptFile.copyTo(outFile, overwrite = true)
+
+            if (len < smallestSize) {
+              smallestSize = len
+              attemptFile.copyTo(smallestFile, overwrite = true)
             }
+
             if (len <= targetBytes) {
               targetMet = true
-              break
+              if (mid < bestFitIdx) {
+                bestFitIdx = mid
+                attemptFile.copyTo(bestFitFile, overwrite = true)
+              }
+              // Try a sharper (smaller index) tier that still fits under the limit.
+              hi = mid - 1
+            } else {
+              // Too large — move to a smaller (higher index) tier.
+              lo = mid + 1
             }
+          }
+
+          if (targetMet && bestFitFile.exists()) {
+            bestFitFile.copyTo(outFile, overwrite = true)
+          } else if (smallestFile.exists()) {
+            smallestFile.copyTo(outFile, overwrite = true)
           }
         } finally {
           try { attemptFile.delete() } catch (_: Exception) {}
+          try { bestFitFile.delete() } catch (_: Exception) {}
+          try { smallestFile.delete() } catch (_: Exception) {}
         }
 
         // If even smallest candidate ended up bigger than original, keep original untouched.

@@ -165,7 +165,7 @@ export const bn: TranslationSchema = {
     btnMergePdfs: 'PDF জুড়ুন',
     btnExtractPages: 'বাছাই করা পেজ সেভ করুন',
     btnConvertToFormat: '{format} হিসেবে সেভ করুন',
-    btnProcessOffline: 'ফাইল তৈরি করুন',
+    btnProcessOffline: 'কনভার্ট করুন',
     errPickBothSides: 'অনুগ্রহ করে ID কার্ডের সামনে ও পিছনের ছবি বাছুন।',
     errPickOneImage: 'প্রথমে অন্তত একটি ছবি বাছুন।',
     errPickTwoPdfs: 'জোড়া দিতে অন্তত ২টি PDF বাছুন।',
